@@ -17,7 +17,7 @@ class TemporalBatchNormTest(unittest.TestCase):
                 with torch.no_grad():
                     pooled.weight.uniform_(0.5, 1.5)
                     pooled.bias.normal_()
-                norm = StepBatchNorm(pooled, 'global', 0.1)
+                norm = StepBatchNorm(pooled, 'global', 0.1, temporal_causal=True)
                 x = torch.randn(contexts, 6, steps, 4, requires_grad=True)
                 rows = x.reshape(-1, 4)
                 norm.begin_step()
@@ -42,10 +42,27 @@ class TemporalBatchNormTest(unittest.TestCase):
 
     def test_one_window_uses_saved_statistics(self):
         source = nn.BatchNorm1d(4).eval()
-        norm = StepBatchNorm(source, 'global', 0.1)
+        norm = StepBatchNorm(source, 'global', 0.1, temporal_causal=True)
         x = torch.randn(8, 4)
         norm.begin_step()
         norm.set_groups(torch.zeros(8, dtype=torch.long), 1, 8)
         torch.testing.assert_close(norm(x), source(x))
         norm.commit_step()
         torch.testing.assert_close(norm.state_dict(), source.state_dict())
+
+    def test_default_pooled_batchnorm_matches_pytorch(self):
+        torch.manual_seed(3072)
+        pooled = nn.BatchNorm1d(4)
+        with torch.no_grad():
+            pooled.weight.uniform_(0.5, 1.5)
+            pooled.bias.normal_()
+        norm = StepBatchNorm(pooled, 'global', 0.1)
+        self.assertFalse(norm.temporal_causal)
+        rows = torch.randn(48, 4)
+        norm.begin_step()
+        norm.set_groups(torch.zeros(len(rows), dtype=torch.long), 1, 8, contexts=1)
+        y = norm(rows)
+        expected = pooled(rows)
+        norm.commit_step()
+        torch.testing.assert_close(y, expected)
+        torch.testing.assert_close(norm.state_dict(), pooled.state_dict())

@@ -90,4 +90,5 @@ A four-task cell has one export per task; evaluate each task with its own folder
   ```
 
   This selects the Socket transport on `lo` with the Ring algorithm and Simple protocol. It disables P2P, InfiniBand, shared-memory transport, and NCCL's cuMem device and host allocations.
+- Pass `--temporal-causal-bn` to `train.py` to normalize each frame and prediction `(context start, offset)` position separately across the global batch during training (off by default to match the published checkpoints and paper runs).
 - More data-loader workers (`workers` in `src/protocol.py`) help on machines with spare CPU cores.

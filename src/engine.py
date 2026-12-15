@@ -41,10 +41,13 @@ class MixedModel(nn.Module):
         self.cfgs, self.contract = cfgs, contract
         if len(models) != 1:
             raise ValueError('shared-BN model owns exactly one model across every task')
-        replace_bn(models[0].projector, 'global', contract['bn_momentum'])
+        temporal_causal_bn = bool(contract.get('temporal_causal_bn', False))
+        replace_bn(models[0].projector, 'global', contract['bn_momentum'],
+                   temporal_causal=temporal_causal_bn)
         if contract['pred_proj_norm'] == 'batch':
             # Same global mixed-task logical groups as the visual projector.
-            replace_bn(models[0].pred_proj, 'global', contract['bn_momentum'])
+            replace_bn(models[0].pred_proj, 'global', contract['bn_momentum'],
+                       temporal_causal=temporal_causal_bn)
         for model in ([] if contract['pred_proj_norm'] == 'batch' else models):
             if any(isinstance(m, (nn.modules.batchnorm._BatchNorm, nn.LayerNorm))
                    for m in model.pred_proj.modules()):

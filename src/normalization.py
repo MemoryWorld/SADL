@@ -16,11 +16,12 @@ def world_size():
 
 
 class StepBatchNorm(nn.SyncBatchNorm):
-    def __init__(self, source, scope, momentum):
+    def __init__(self, source, scope, momentum, temporal_causal=False):
         super().__init__(source.num_features, eps=source.eps, momentum=1.0,
                          affine=source.affine, track_running_stats=True)
         self.load_state_dict(source.state_dict(), strict=True)
         self.scope, self.step_momentum = scope, momentum
+        self.temporal_causal = bool(temporal_causal)
         self._start = None
         self._groups = None
 
@@ -104,7 +105,7 @@ class StepBatchNorm(nn.SyncBatchNorm):
             if global_scope and world_size() > 1:
                 dist.all_reduce(counts)
             counts = counts.tolist()
-        if self._num_groups == 1 and global_scope and self._tokens and counts[0]:
+        if self.temporal_causal and self._num_groups == 1 and global_scope and self._tokens and counts[0]:
             return self._normalize_positions(x, counts[0] // self._tokens)
         if self._num_groups == 1 and counts[0] >= 2 and global_scope:
             # One logical group: identical to selecting every row.
@@ -158,12 +159,13 @@ class StepBatchNorm(nn.SyncBatchNorm):
         self._groups = None
 
 
-def replace_bn(module, scope, momentum):
+def replace_bn(module, scope, momentum, temporal_causal=False):
     for name, child in list(module.named_children()):
         if isinstance(child, nn.modules.batchnorm._BatchNorm):
-            setattr(module, name, StepBatchNorm(child, scope, momentum))
+            setattr(module, name, StepBatchNorm(child, scope, momentum,
+                                                temporal_causal=temporal_causal))
         else:
-            replace_bn(child, scope, momentum)
+            replace_bn(child, scope, momentum, temporal_causal=temporal_causal)
 
 
 def norms(module):

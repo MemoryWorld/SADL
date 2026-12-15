@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--gpus', required=True, help='four comma-separated GPU indices')
     parser.add_argument('--datasets', type=Path, required=True)
     parser.add_argument('--runs', type=Path, default=ROOT / 'runs')
+    parser.add_argument('--temporal-causal-bn', action='store_true',
+                        help='normalize each frame/prediction position separately across the global batch')
     args = parser.parse_args()
     if len(args.gpus.split(',')) != 4:
         parser.error('--gpus needs four GPU indices')
@@ -41,6 +43,8 @@ def main():
     command = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc_per_node=4',
                str(ROOT / 'src' / 'train_mixed.py'), '--cell', args.cell,
                '--datasets', str(args.datasets.resolve()), '--output', str(run)]
+    if args.temporal_causal_bn:
+        command.append('--temporal-causal-bn')
     if (run / 'last.ckpt').exists():
         command.append('--resume')
     elif (run / 'contract.json').exists():
