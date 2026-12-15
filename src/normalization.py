@@ -24,9 +24,10 @@ class StepBatchNorm(nn.SyncBatchNorm):
         self._start = None
         self._groups = None
 
-    def set_groups(self, row_groups, num_groups, tokens_per_window=None):
+    def set_groups(self, row_groups, num_groups, tokens_per_window=None, *, contexts=1):
         self._groups, self._num_groups = row_groups, num_groups
         self._tokens = tokens_per_window
+        self._contexts = contexts
 
     def begin_step(self):
         self._start = (self.running_mean.clone(), self.running_var.clone(),
@@ -46,6 +47,40 @@ class StepBatchNorm(nn.SyncBatchNorm):
                                        self.num_batches_tracked), self._start):
                 target.copy_(source)
         self._reset_accumulator()
+
+    def _normalize_positions(self, x, windows):
+        """Normalize each (context start, offset) over the same global batch."""
+        if windows == 1:
+            # A singleton tail has no within-position variance.
+            return F.batch_norm(x, self._start[0], self._start[1],
+                                self.weight, self.bias, False, 0.0, self.eps)
+
+        # Pack time into channels for one SyncBN call, including on empty ranks.
+        batch = len(x) // self._tokens
+        grouped = x.reshape(self._contexts, batch, self._tokens // self._contexts,
+                            self.num_features).transpose(0, 1)
+        packed = grouped.reshape(batch, self._tokens * self.num_features)
+        if not batch:
+            # SyncBN builds empty collective inputs in the input dtype. Match the
+            # statistics dtype on ranks with data, including under BF16 autocast.
+            packed = packed.to(self.running_mean.dtype)
+        norm = nn.SyncBatchNorm if world_size() > 1 else nn.BatchNorm1d
+        bn = norm(packed.size(1), eps=self.eps, momentum=1.0, affine=False,
+                  device=x.device, dtype=self.running_mean.dtype)
+        normalized = bn(packed).reshape_as(grouped).transpose(0, 1).reshape_as(x)
+
+        # Pool the per-position moments for one inference update per step.
+        with torch.no_grad():
+            means = bn.running_mean.view(self._tokens, self.num_features).double()
+            variances = bn.running_var.view_as(means).double()
+            self._sum.add_(means.sum(0), alpha=windows)
+            self._variance_sum.add_(variances.sum(0), alpha=windows - 1)
+            self._variance_sum.add_((means - means.mean(0)).square().sum(0), alpha=windows)
+            self._count += windows * self._tokens
+            self._dof += windows * self._tokens - 1
+        if self.affine:
+            normalized = torch.addcmul(self.bias, normalized, self.weight)
+        return normalized.to(x.dtype)
 
     def forward(self, x):
         if not self.training:
@@ -69,6 +104,8 @@ class StepBatchNorm(nn.SyncBatchNorm):
             if global_scope and world_size() > 1:
                 dist.all_reduce(counts)
             counts = counts.tolist()
+        if self._num_groups == 1 and global_scope and self._tokens and counts[0]:
+            return self._normalize_positions(x, counts[0] // self._tokens)
         if self._num_groups == 1 and counts[0] >= 2 and global_scope:
             # One logical group: identical to selecting every row.
             normalized = (super().forward(x) if world_size() > 1 else

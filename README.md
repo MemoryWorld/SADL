@@ -157,10 +157,11 @@ embeddings. Tasks: PushT, Cube, Reacher, TwoRoom.
 
 ### BatchNorm
 
-- Every optimizer step uses a global batch of 256 windows of 8 frames. Windows are assigned to the BatchNorm
-  population by their position in the global batch before they are split across GPUs; the projector and the
-  prediction projector use one synchronized BatchNorm population over that batch. Multi-task batches are
-  task-balanced (64 windows per task) and shuffled, so every normalization call sees all tasks.
+- Each full optimizer step uses 256 windows of 8 frames. Multi-task batches contain 64 windows per task,
+  shuffled before sharding. Both projectors synchronize statistics across GPUs and tasks.
+- During training the visual projector normalizes each frame position separately. The prediction projector
+  does the same for each context start and offset, so later frames and actions cannot affect earlier predictions.
+  Each projector pools the position statistics for a single running update per step.
 - At inference all tasks use the same saved running statistics: no task-specific normalization, no statistics
   re-estimation and no task input. The task only selects the action dimension and the action scaling.
 - One action encoder, predictor, prediction projector and (INTACT) actor are shared by all tasks.
