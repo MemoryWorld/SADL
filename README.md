@@ -161,6 +161,10 @@ embeddings. Tasks: PushT, Cube, Reacher, TwoRoom.
   population by their position in the global batch before they are split across GPUs; the projector and the
   prediction projector use one synchronized BatchNorm population over that batch. Multi-task batches are
   task-balanced (64 windows per task) and shuffled, so every normalization call sees all tasks.
+- Pass `--temporal-causal-bn` to `train.py` (opt-in; off by default to preserve exact paper/LeWM reproduction) to
+  normalize each frame position in the visual projector and each `(context start, offset)` position in the
+  prediction projector separately across the global batch during training, while pooling the per-position
+  statistics into a single running update per step.
 - At inference all tasks use the same saved running statistics: no task-specific normalization, no statistics
   re-estimation and no task input. The task only selects the action dimension and the action scaling.
 - One action encoder, predictor, prediction projector and (INTACT) actor are shared by all tasks.

@@ -207,6 +207,8 @@ def export_models(out, model, cfgs, c):
 
 def run(args):
     c = read_cell(args.matrix, args.cell)
+    if args.temporal_causal_bn:
+        c['temporal_causal_bn'] = True
     world = int(os.environ.get('WORLD_SIZE', 1))
     rank, local_rank = int(os.environ.get('RANK', 0)), int(os.environ.get('LOCAL_RANK', 0))
     if world != c['world_size']:
@@ -244,7 +246,10 @@ def run(args):
             downstream=c['downstream'], execution=model.execution_receipt,
             actual_sigreg_weight=model.regularizer.output_weight,
             actual_sadl_weight=model.regularizer.bridge_weight,
-            normalization='one SyncBN population over the global batch, grouped by window position before sharding',
+            normalization=(
+                'one SyncBN population per (context, frame/offset) position over the global batch, pooled for running updates'
+                if c.get('temporal_causal_bn', False) else
+                'one SyncBN population over the global batch, grouped by window position before sharding'),
             history=c['history_size'], frames=c['frames'], frameskip=c['frameskip']))
     optimizer = torch.optim.AdamW(model.parameters(), lr=c['lr'],
                                  weight_decay=c['weight_decay'], fused=True)
@@ -370,4 +375,5 @@ if __name__ == '__main__':
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--resume', action='store_true')
     p.add_argument('--restart-unstarted', action='store_true')
+    p.add_argument('--temporal-causal-bn', action='store_true')
     run(p.parse_args())

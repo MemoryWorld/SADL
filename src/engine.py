@@ -41,10 +41,13 @@ class MixedModel(nn.Module):
         self.cfgs, self.contract = cfgs, contract
         if len(models) != 1:
             raise ValueError('shared-BN model owns exactly one model across every task')
-        replace_bn(models[0].projector, 'global', contract['bn_momentum'])
+        temporal_causal_bn = bool(contract.get('temporal_causal_bn', False))
+        replace_bn(models[0].projector, 'global', contract['bn_momentum'],
+                   temporal_causal=temporal_causal_bn)
         if contract['pred_proj_norm'] == 'batch':
             # Same global mixed-task logical groups as the visual projector.
-            replace_bn(models[0].pred_proj, 'global', contract['bn_momentum'])
+            replace_bn(models[0].pred_proj, 'global', contract['bn_momentum'],
+                       temporal_causal=temporal_causal_bn)
         for model in ([] if contract['pred_proj_norm'] == 'batch' else models):
             if any(isinstance(m, (nn.modules.batchnorm._BatchNorm, nn.LayerNorm))
                    for m in model.pred_proj.modules()):
@@ -75,13 +78,14 @@ class MixedModel(nn.Module):
         boundaries = positions.new_tensor([self.contract['global_batch']]).cumsum(0)[:-1]
         return torch.bucketize(positions.contiguous(), boundaries, right=True)
 
-    def set_normalization_groups(self, module, positions, tokens_per_window):
+    def set_normalization_groups(self, module, positions, tokens_per_window, *, contexts=1):
         if not self.training:
             return
         groups = self.logical_groups(positions)
-        rows = groups.repeat_interleave(tokens_per_window)
+        # Predictor rows are ordered by context start, batch, then offset.
+        rows = groups.repeat(contexts).repeat_interleave(tokens_per_window)
         for normalizer in norms(module):
-            normalizer.set_groups(rows, len([self.contract['global_batch']]), tokens_per_window)
+            normalizer.set_groups(rows, 1, contexts * tokens_per_window, contexts=contexts)
 
     def visual(self, pixels, positions=None):
         model = self.models[0]
@@ -133,14 +137,14 @@ class MixedModel(nn.Module):
         from torch.nn import functional as F
         from train import construct_intents
         model, cfg = self.models[0], self.cfgs[0]
+        prefix = min(self.contract['history_size'], z.shape[1] - 1)
+        starts = range(z.shape[1] - prefix)
+        if self.contract['pred_proj_norm'] == 'batch' and self.training:
+            # Empty shards must use the same layout for the SyncBN collectives.
+            self.set_normalization_groups(model.pred_proj, batch['position'], prefix, contexts=len(starts))
         if not len(z):
             empty = z.sum() * 0
             if self.contract['pred_proj_norm'] == 'batch' and self.training:
-                # An empty tail shard must still join the pred_proj SyncBN collectives.
-                prefix = min(self.contract['history_size'], z.shape[1] - 1)
-                for normalizer in norms(model.pred_proj):
-                    normalizer.set_groups(batch['position'].new_zeros(0), len([self.contract['global_batch']]),
-                                          (z.shape[1] - prefix) * prefix)
                 empty = empty + model.pred_proj(z.new_zeros((0, z.shape[-1]))).sum() * 0
             return empty, {i: z.new_zeros(5) for i in range(len(self.cfgs))}
         action = F.pad(batch['action'], (0, model.max_action_dim - batch['action'].shape[-1]))
@@ -148,16 +152,9 @@ class MixedModel(nn.Module):
         encoded = model.action_encoder(torch.cat((action, previous), 1))
         act, prev = encoded.split(z.shape[1], 1)
         # Batch all sliding contexts. There is no task-local predictor or task-local BN.
-        prefix = min(self.contract['history_size'], z.shape[1] - 1)
-        starts = list(range(z.shape[1] - prefix))
         contexts = torch.cat([z[:, i:i+prefix] for i in starts])
         actions = torch.cat([act[:, i:i+prefix] for i in starts])
         raw = model.predictor(contexts, actions)
-        if self.contract['pred_proj_norm'] == 'batch' and self.training:
-            groups = self.logical_groups(batch['position'])
-            rows = groups.repeat(len(starts)).repeat_interleave(raw.shape[1])
-            for normalizer in norms(model.pred_proj):
-                normalizer.set_groups(rows, len([self.contract['global_batch']]), len(starts) * raw.shape[1])
         projected = model.pred_proj(raw.flatten(0, 1)).reshape_as(raw)
         if model.predict_residual:
             projected = projected + contexts
